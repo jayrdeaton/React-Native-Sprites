@@ -9,6 +9,7 @@ export const Path = jest.fn(() => null)
 export const Circle = jest.fn(() => null)
 export const Rect = jest.fn(() => null)
 export const Line = jest.fn(() => null)
+export const Picture = jest.fn(() => null)
 export const Group = jest.fn(({ children }) => children ?? null)
 
 // vec() is a plain data constructor in the real library, not a rendered primitive - mocked as a
@@ -42,7 +43,56 @@ const pathBuilderLineTo = jest.fn(function (this: unknown) {
 })
 const pathBuilderDetach = jest.fn(() => ({}))
 
+// What a recorded picture holds here (the real SkPicture is opaque): every circle drawn into it, with
+// the paint's state copied as it was drawn (as Skia does), so a test can read one paint reused at
+// different alphas. The bounds are the rect handed to beginRecording.
+export type MockRect = { x: number; y: number; width: number; height: number }
+export type MockDrawnCircle = { cx: number; cy: number; r: number; color: string; alpha: number; antiAlias: boolean }
+export type MockPicture = { circles: MockDrawnCircle[]; bounds: MockRect | undefined; dispose: jest.Mock }
+type MockColor = { css: string; alpha: number }
+
+// setColor takes the color's own alpha, as Skia's does, so setAlphaf after it replaces that alpha.
+function makePaint() {
+  const state = { color: '', alpha: 1, antiAlias: false }
+  return {
+    state,
+    setAntiAlias: jest.fn((antiAlias: boolean) => {
+      state.antiAlias = antiAlias
+    }),
+    setColor: jest.fn((color: MockColor) => {
+      state.color = color.css
+      state.alpha = color.alpha
+    }),
+    setAlphaf: jest.fn((alpha: number) => {
+      state.alpha = alpha
+    }),
+    getAlphaf: jest.fn(() => state.alpha),
+    dispose: jest.fn()
+  }
+}
+
+function makePictureRecorder() {
+  const circles: MockDrawnCircle[] = []
+  let bounds: MockRect | undefined
+  return {
+    beginRecording: jest.fn((rect?: MockRect) => {
+      bounds = rect
+      return {
+        drawCircle: jest.fn((cx: number, cy: number, r: number, paint: ReturnType<typeof makePaint>) => {
+          circles.push({ cx, cy, r, ...paint.state })
+        })
+      }
+    }),
+    finishRecordingAsPicture: jest.fn((): MockPicture => ({ circles, bounds, dispose: jest.fn() })),
+    dispose: jest.fn()
+  }
+}
+
 export const Skia = {
+  // Only an rgba() string's alpha matters to a test here; every other color counts as opaque.
+  Color: jest.fn((css: string): MockColor => ({ css, alpha: Number(/^rgba\(.*,\s*([\d.]+)\)$/.exec(css)?.[1] ?? 1) })),
+  Paint: jest.fn(makePaint),
+  PictureRecorder: jest.fn(makePictureRecorder),
   Path: { Make: jest.fn(makePath) },
   PathBuilder: {
     Make: jest.fn(() => ({

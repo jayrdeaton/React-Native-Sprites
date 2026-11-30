@@ -1,5 +1,4 @@
-import { Circle, Group } from '@shopify/react-native-skia'
-import { useMemo } from 'react'
+import { Circle, Group, Picture, Skia } from '@shopify/react-native-skia'
 import { SharedValue, useDerivedValue } from 'react-native-reanimated'
 
 import { gravityParticleAngleRad, gravityParticleDotRadius, gravityParticleOpacity, gravityParticlePhase, gravityParticleRadius, gravityParticleSizeScale } from './gravityParticleMath'
@@ -18,8 +17,10 @@ const DEFAULT_MAX_DOT_RADIUS_PX = 3
 const DEFAULT_HOLE_FILL_OPACITY = 1
 const DEFAULT_HOLE_OUTLINE_WIDTH_PX = 1.5
 
-type GravityWellParticleProps = {
-  index: number
+// Room past the outermost dot's own edge for its anti-aliased rim.
+const PICTURE_MARGIN_PX = 1
+
+type GravityParticlesOptions = {
   x: SharedValue<number>
   y: SharedValue<number>
   holeRadius: SharedValue<number>
@@ -32,31 +33,61 @@ type GravityWellParticleProps = {
   maxHoleRadiusForScale?: number
 }
 
-// One particle orbiting the gravity well - a per-instance array of these (see GravityWell's own
-// particleIndices) is what actually gets rendered, the same "component per instance, hooks can't be
-// called in a loop" reasoning both source components already followed. angleRad is a plain per-index
-// constant (golden-angle spread) rather than a SharedValue - it never changes once a particle exists.
-function GravityWellParticle({ index, x, y, holeRadius, attracting, progress, foreground, particleCount, minDotRadius, maxDotRadius, maxHoleRadiusForScale }: GravityWellParticleProps) {
-  const angleRad = gravityParticleAngleRad(index)
-  const phase = useDerivedValue(() => gravityParticlePhase(progress.value, index, particleCount))
-  // Bounded by the hole's own edge, not some larger field beyond it - particles stay contained inside
-  // the well itself (0 at the center, holeRadius.value at its edge), never spilling into whatever's
-  // around it. Reading attracting.value directly here (rather than some closed-over boolean) is what
-  // lets a live polarity flip take effect on the very next frame.
-  const orbitRadius = useDerivedValue(() => gravityParticleRadius(phase.value, 0, holeRadius.value, attracting.value))
-  const cx = useDerivedValue(() => x.value + Math.cos(angleRad) * orbitRadius.value)
-  const cy = useDerivedValue(() => y.value + Math.sin(angleRad) * orbitRadius.value)
-  const opacity = useDerivedValue(() => gravityParticleOpacity(phase.value))
-  // Depth (gravityParticleDotRadius, center-to-edge within this particle's own hole) optionally times
-  // an overall scale (gravityParticleSizeScale, how big that whole range gets given how strong the
-  // well currently is) - maxHoleRadiusForScale omitted skips the multiply entirely (BoxHockey's
-  // wells don't scale by strength), given applies it (Swirlio's behavior).
-  const dotRadius = useDerivedValue(() => {
-    const depthRadius = gravityParticleDotRadius(orbitRadius.value, holeRadius.value, minDotRadius, maxDotRadius)
-    if (maxHoleRadiusForScale === undefined) return depthRadius
-    return depthRadius * gravityParticleSizeScale(holeRadius.value, maxHoleRadiusForScale)
+// Every particle of one well, recorded each frame into one picture, so the canvas holds ONE moving
+// value for all of them. They used to be a Circle each with its own animated cx, cy, r and opacity:
+// 56 moving values a well at the default count. A Skia canvas reads every animated value it holds
+// whenever anything on it re-renders, and on native reading one that has changed since is a trip from
+// the JS thread to the UI thread and back, about a frame apiece. PuckTastic's board of 5 wells froze
+// its JS thread for 3.5 to 6 seconds a board change that way, on a slow Android phone.
+//
+// The recorder is used directly, not through Skia's createPicture, which never disposes its own: on
+// the web that and the paint are CanvasKit (WASM) objects no garbage collector frees, and recording
+// every frame would leak about 3 KB a well a frame. Both are safe to dispose once recording is done.
+// The picture itself is NOT disposed here: on native the JS thread can still be reading the last one
+// as the UI thread makes the next, and a disposed picture throws there. The garbage collector frees
+// pictures on both platforms (CanvasKit registers them for finalization, unlike recorders and paints).
+function useGravityParticles({ x, y, holeRadius, attracting, progress, foreground, particleCount, minDotRadius, maxDotRadius, maxHoleRadiusForScale }: GravityParticlesOptions) {
+  return useDerivedValue(() => {
+    // Each value read once, up here: the first run is on the JS thread (Reanimated's initial value),
+    // where on native reading a moving one is a trip to the UI thread. Read live rather than closed
+    // over, so a dragged well or a flipped polarity shows on the very next frame.
+    const centerX = x.value
+    const centerY = y.value
+    const radius = holeRadius.value
+    const pulling = attracting.value
+    const clock = progress.value
+    // Optional overall scale (how big every dot gets given how strong the well currently is) on top of
+    // gravityParticleDotRadius's own center-to-edge depth - maxHoleRadiusForScale omitted leaves dots
+    // at their depth size (BoxHockey's wells don't scale by strength), given applies it (Swirlio's).
+    const dotScale = maxHoleRadiusForScale === undefined ? 1 : gravityParticleSizeScale(radius, maxHoleRadiusForScale)
+
+    // Recorded without bounds, a picture's are (0, 0) and up, and one drawn left of or above the origin
+    // of its own Group could be culled.
+    const reach = Math.abs(radius) + Math.max(minDotRadius, maxDotRadius) + PICTURE_MARGIN_PX
+    const recorder = Skia.PictureRecorder()
+    const canvas = recorder.beginRecording(Skia.XYWHRect(centerX - reach, centerY - reach, reach * 2, reach * 2))
+    const paint = Skia.Paint()
+    paint.setAntiAlias(true)
+    paint.setColor(Skia.Color(foreground.value))
+    const foregroundAlpha = paint.getAlphaf()
+
+    for (let index = 0; index < particleCount; index++) {
+      const phase = gravityParticlePhase(clock, index, particleCount)
+      // Bounded by the hole's own edge, not some larger field beyond it - particles stay contained
+      // inside the well itself (0 at the center, the hole's radius at its edge), never spilling into
+      // whatever's around it.
+      const orbitRadius = gravityParticleRadius(phase, 0, radius, pulling)
+      const angleRad = gravityParticleAngleRad(index)
+      const dotRadius = gravityParticleDotRadius(orbitRadius, radius, minDotRadius, maxDotRadius) * dotScale
+      paint.setAlphaf(foregroundAlpha * gravityParticleOpacity(phase))
+      canvas.drawCircle(centerX + Math.cos(angleRad) * orbitRadius, centerY + Math.sin(angleRad) * orbitRadius, dotRadius, paint)
+    }
+
+    const picture = recorder.finishRecordingAsPicture()
+    paint.dispose()
+    recorder.dispose()
+    return picture
   })
-  return <Circle cx={cx} cy={cy} r={dotRadius} color={foreground} opacity={opacity} />
 }
 
 export type GravityWellProps = {
@@ -89,22 +120,28 @@ export type GravityWellProps = {
 // drawn at the same cx/cy/r as the fill, after every particle (matching Swirlio's own "drawn last, on
 // top of the particles" comment) so the hole still reads as a distinct shape against a background
 // close in value to its own fill.
+//
+// The particles are one Picture (see useGravityParticles), which carries its own paint: an ancestor
+// Group's opacity, blend mode or color filter reaches the hole and the outline but not them. Put it on
+// the Group's `layer` to fade a whole well.
 export function GravityWell({ x, y, holeRadius, attracting, progress, foreground, holeFillColor, holeFillOpacity, holeOutlineColor, holeOutlineWidth, particleCount, minDotRadius, maxDotRadius, maxHoleRadiusForScale }: GravityWellProps) {
-  const resolvedParticleCount = particleCount ?? DEFAULT_PARTICLE_COUNT
-  const resolvedMinDotRadius = minDotRadius ?? DEFAULT_MIN_DOT_RADIUS_PX
-  const resolvedMaxDotRadius = maxDotRadius ?? DEFAULT_MAX_DOT_RADIUS_PX
-
-  // Per-instance, not module-level - particleCount is now a runtime prop, so a fixed-size constant
-  // array (as both source components used, back when their own particle counts were hardcoded)
-  // would no longer track it.
-  const particleIndices = useMemo(() => Array.from({ length: particleCount ?? DEFAULT_PARTICLE_COUNT }, (_, index) => index), [particleCount])
+  const particles = useGravityParticles({
+    x,
+    y,
+    holeRadius,
+    attracting,
+    progress,
+    foreground,
+    particleCount: particleCount ?? DEFAULT_PARTICLE_COUNT,
+    minDotRadius: minDotRadius ?? DEFAULT_MIN_DOT_RADIUS_PX,
+    maxDotRadius: maxDotRadius ?? DEFAULT_MAX_DOT_RADIUS_PX,
+    maxHoleRadiusForScale
+  })
 
   return (
     <Group>
       <Circle cx={x} cy={y} r={holeRadius} color={holeFillColor ?? foreground} opacity={holeFillOpacity ?? DEFAULT_HOLE_FILL_OPACITY} />
-      {particleIndices.map((index) => (
-        <GravityWellParticle key={index} index={index} x={x} y={y} holeRadius={holeRadius} attracting={attracting} progress={progress} foreground={foreground} particleCount={resolvedParticleCount} minDotRadius={resolvedMinDotRadius} maxDotRadius={resolvedMaxDotRadius} maxHoleRadiusForScale={maxHoleRadiusForScale} />
-      ))}
+      <Picture picture={particles} />
       {holeOutlineColor && <Circle cx={x} cy={y} r={holeRadius} style='stroke' strokeWidth={holeOutlineWidth ?? DEFAULT_HOLE_OUTLINE_WIDTH_PX} color={holeOutlineColor} />}
     </Group>
   )
